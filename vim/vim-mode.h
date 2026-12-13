@@ -28,7 +28,15 @@ typedef enum VimSubCommand {
   VIM_SUBCMD_df   = 240,
   VIM_SUBCMD_yf   = 241,
   VIM_SUBCMD_dt   = 242, 
-  VIM_SUBCMD_yt   = 243, 
+  VIM_SUBCMD_yt   = 243,
+  VIM_SUBCMD_yg   = 244,
+  VIM_SUBCMD_dF   = 245,
+  VIM_SUBCMD_yF   = 246,
+  VIM_SUBCMD_dT   = 247,
+  VIM_SUBCMD_yT   = 248,
+  VIM_SUBCMD_cF   = 249,
+  VIM_SUBCMD_cT   = 250,
+  VIM_SUBCMD_cg   = 251,
 } VimSubCommand;
 
 typedef struct VimProcessorState {
@@ -112,6 +120,66 @@ void push_vim_cmd_entry(Arena* arena, VimCmdBufferList* lst, EditorCmd* cmd) {
   entry->cmd = *cmd;
   SLLQueuePush(lst->first, lst->last, entry);
   ++lst->count;
+}
+
+void vim_change_state(VimProcessorState* vim_state, VimState next_state);
+
+void vim_push_operator_motion(Arena* arena, EditorCtx* ctx, VimCmdBufferList* cmd_lst, EditorCmd* cmd, VimProcessorState* vim_state, VimSubCommand op, uint32_t motion) {
+  uint32_t extend_motion = 0;
+  if (motion == ED_NavMatchingEncloser) {
+    EditorCursorArray cursors = {0};
+    ed_cursor_ranges(arena, ctx, &cursors);
+    if (cursors.size == 1) {
+      EditorOffsetRange range = {0};
+      range.first_off = cursors.array[0].cursor_off;
+      range.last_off = range.first_off + 1;
+      String8 character = {0};
+      ed_string_at_range(arena, ctx, &range, &character);
+      if (character.size == 1 && (character.str[0] == '(' || character.str[0] == '[' || character.str[0] == '{')) {
+        extend_motion = ED_NavRight;
+      } else if (character.size == 1 && (character.str[0] == ')' || character.str[0] == ']' || character.str[0] == '}')) {
+        extend_motion = ED_NavLeft;
+      }
+    }
+  }
+
+  cmd->cmd = motion;
+  cmd->flags = ED_FLG_UpdateSelection;
+  cmd->byte_offsets.array = 0;
+  cmd->byte_offsets.size = 0;
+  push_vim_cmd_entry(arena, cmd_lst, cmd);
+  if (extend_motion != 0) {
+    cmd->cmd = extend_motion;
+    cmd->flags = ED_FLG_UpdateSelection;
+    push_vim_cmd_entry(arena, cmd_lst, cmd);
+  }
+
+  cmd->flags = 0;
+  if (op == VIM_SUBCMD_y) {
+    EditorCursorArray cursors = {0};
+    ed_cursor_ranges(arena, ctx, &cursors);
+    uint64_t* cursor_offsets = push_array(arena, uint64_t, cursors.size);
+    for EachIndex(i, cursors.size) {
+      cursor_offsets[i] = cursors.array[i].cursor_off;
+    }
+    cmd->cmd = ED_RequestClipboardCopy;
+    push_vim_cmd_entry(arena, cmd_lst, cmd);
+    cmd->cmd = ED_SelectionClearSelections;
+    push_vim_cmd_entry(arena, cmd_lst, cmd);
+    cmd->cmd = ED_NavMoveCursorTo;
+    cmd->byte_offsets.array = cursor_offsets;
+    cmd->byte_offsets.size = cursors.size;
+    push_vim_cmd_entry(arena, cmd_lst, cmd);
+    vim_change_state(vim_state, VIM_STATE_Default);
+  } else {
+    cmd->cmd = ED_DelDeleteChar;
+    push_vim_cmd_entry(arena, cmd_lst, cmd);
+    if (op == VIM_SUBCMD_c) {
+      vim_change_state(vim_state, VIM_STATE_Insert);
+    } else {
+      vim_change_state(vim_state, VIM_STATE_Default);
+    }
+  }
 }
 
 void flush_vim_cmd_list(EditorCtx* ctx, VimProcessorState* vim_state, VimCmdBufferList* lst) {
@@ -734,11 +802,50 @@ void vim_process_cmd(EditorCtx* ctx, VimProcessorState* vim_state, char c) {
 
   uint64_t cursor_offset = 0;
   uint64_t pos_offset = 0;
+  EditorCursorArray cursors = {0};
+  String8 search_string = str8(&c, 1);
   switch (prev_sub_cmd) {
     case VIM_SUBCMD_r:
       cmd.cmd = ED_InsReplace;
       cmd.buf = str8(&c, 1);
       push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
+      break;
+    case VIM_SUBCMD_dF:
+    case VIM_SUBCMD_yF:
+    case VIM_SUBCMD_cF:
+    case VIM_SUBCMD_dT:
+    case VIM_SUBCMD_yT:
+    case VIM_SUBCMD_cT:
+      {
+        int search_forward = prev_sub_cmd == VIM_SUBCMD_dT ||
+            prev_sub_cmd == VIM_SUBCMD_yT || prev_sub_cmd == VIM_SUBCMD_cT;
+        int64_t offset = (prev_sub_cmd == VIM_SUBCMD_dT ||
+            prev_sub_cmd == VIM_SUBCMD_yT || prev_sub_cmd == VIM_SUBCMD_cT) ? 1 : 0;
+        ed_cursor_ranges(scratch.arena, ctx, &cursors);
+        uint64_t* cursor_positions = push_array_no_zero(scratch.arena, uint64_t, cursors.size);
+        uint64_t* base_positions = push_array_no_zero(scratch.arena, uint64_t, cursors.size);
+        for EachIndex(i, cursors.size) {
+          base_positions[i] = cursors.array[i].cursor_off;
+          cursor_positions[i] = search_in_line(scratch.arena, ctx,
+              cursors.array[i].cursor_off, search_string, search_forward) + offset;
+        }
+        move_to_selection(scratch.arena, &cmd_lst, &cmd, cursor_positions, cursors.size);
+        if (prev_sub_cmd == VIM_SUBCMD_yF || prev_sub_cmd == VIM_SUBCMD_yT) {
+          cmd.cmd = ED_RequestClipboardCopy;
+          push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
+          cmd.cmd = ED_SelectionClearSelections;
+          cmd.flags = 0;
+          push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
+          move_to(scratch.arena, &cmd_lst, &cmd, base_positions, cursors.size);
+        } else {
+          cmd.cmd = ED_DelDeleteChar;
+          cmd.flags = 0;
+          push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
+          if (prev_sub_cmd == VIM_SUBCMD_cF || prev_sub_cmd == VIM_SUBCMD_cT) {
+            vim_change_state(vim_state, VIM_STATE_Insert);
+          }
+        }
+      }
       break;
     case VIM_SUBCMD_t:
       pos_offset = -1;
@@ -831,8 +938,12 @@ void vim_process_cmd(EditorCtx* ctx, VimProcessorState* vim_state, char c) {
           break;
           // Movement.
         case 'h':
-          cmd.cmd = ED_NavLeft;
-          push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
+          if (prev_sub_cmd == VIM_SUBCMD_d || prev_sub_cmd == VIM_SUBCMD_c || prev_sub_cmd == VIM_SUBCMD_y) {
+            vim_push_operator_motion(scratch.arena, ctx, &cmd_lst, &cmd, vim_state, prev_sub_cmd, ED_NavLeft);
+          } else {
+            cmd.cmd = ED_NavLeft;
+            push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
+          }
           break;
         case 'j':
           if (prev_sub_cmd == VIM_SUBCMD_d) {
@@ -850,32 +961,66 @@ void vim_process_cmd(EditorCtx* ctx, VimProcessorState* vim_state, char c) {
           }
           break;
         case 'k':
-          cmd.cmd = ED_NavLineUp;
-          push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
+          if (prev_sub_cmd == VIM_SUBCMD_d) {
+            EditorCursorArray cursors = {0};
+            ed_cursor_ranges(scratch.arena, ctx, &cursors);
+            if (cursors.size == 1) {
+              uint64_t line = ed_line_at_offset(ctx, cursors.array[0].cursor_off);
+              uint64_t first_line = line > 1 ? line - 1 : line;
+              uint64_t line_count = line > 1 ? 2 : 1;
+              uint64_t* target = push_array(scratch.arena, uint64_t, 1);
+              EditorOffsetRange range = {0};
+              ed_byte_range_at_line(ctx, first_line, &range);
+              *target = range.first_off;
+              cmd.cmd = ED_SelectionClearSelections;
+              push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
+              cmd.cmd = ED_NavMoveCursorTo;
+              cmd.byte_offsets.array = target;
+              cmd.byte_offsets.size = 1;
+              push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
+              cmd.cmd = ED_DelDeleteLine;
+              cmd.byte_offsets.array = 0;
+              cmd.byte_offsets.size = 0;
+              for (uint64_t i = 0; i < line_count; ++i) {
+                push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
+              }
+              vim_change_state(vim_state, VIM_STATE_Default);
+            }
+          } else {
+            cmd.cmd = ED_NavLineUp;
+            push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
+          }
           break;
         case 'l':
-          cmd.cmd = ED_NavRight;
-          push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
+          if (prev_sub_cmd == VIM_SUBCMD_d || prev_sub_cmd == VIM_SUBCMD_c || prev_sub_cmd == VIM_SUBCMD_y) {
+            vim_push_operator_motion(scratch.arena, ctx, &cmd_lst, &cmd, vim_state, prev_sub_cmd, ED_NavRight);
+          } else {
+            cmd.cmd = ED_NavRight;
+            push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
+          }
           break;
         case 'H':
-          {
-            // Make the camera recenter.
+          if (prev_sub_cmd == VIM_SUBCMD_d || prev_sub_cmd == VIM_SUBCMD_c || prev_sub_cmd == VIM_SUBCMD_y) {
+            vim_push_operator_motion(scratch.arena, ctx, &cmd_lst, &cmd, vim_state, prev_sub_cmd, ED_NavCursorTopScreen);
+          } else {
             cmd.flags |= ED_FLG_ResetCamera;
             cmd.cmd = ED_NavCursorTopScreen;
             push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
           }
           break;
         case 'L':
-          {
-            // Make the camera recenter.
+          if (prev_sub_cmd == VIM_SUBCMD_d || prev_sub_cmd == VIM_SUBCMD_c || prev_sub_cmd == VIM_SUBCMD_y) {
+            vim_push_operator_motion(scratch.arena, ctx, &cmd_lst, &cmd, vim_state, prev_sub_cmd, ED_NavCursorBottomScreen);
+          } else {
             cmd.flags |= ED_FLG_ResetCamera;
             cmd.cmd = ED_NavCursorBottomScreen;
             push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
           }
           break;
         case 'M':
-          {
-            // Make the camera recenter.
+          if (prev_sub_cmd == VIM_SUBCMD_d || prev_sub_cmd == VIM_SUBCMD_c || prev_sub_cmd == VIM_SUBCMD_y) {
+            vim_push_operator_motion(scratch.arena, ctx, &cmd_lst, &cmd, vim_state, prev_sub_cmd, ED_NavCursorCenterScreen);
+          } else {
             cmd.flags |= ED_FLG_ResetCamera;
             cmd.cmd = ED_NavCursorCenterScreen;
             push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
@@ -898,7 +1043,9 @@ void vim_process_cmd(EditorCtx* ctx, VimProcessorState* vim_state, char c) {
             cmd.cmd = ED_DelDeleteChar;
             push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
           }
-          else {
+          else if (prev_sub_cmd == VIM_SUBCMD_c || prev_sub_cmd == VIM_SUBCMD_y) {
+            vim_push_operator_motion(scratch.arena, ctx, &cmd_lst, &cmd, vim_state, prev_sub_cmd, ED_NavBeginningOfLine);
+          } else {
             cmd.cmd = ED_NavBeginningOfLine;
             push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
           }
@@ -913,7 +1060,9 @@ void vim_process_cmd(EditorCtx* ctx, VimProcessorState* vim_state, char c) {
             cmd.cmd = ED_DelDeleteChar;
             push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
           }
-          else {
+          else if (prev_sub_cmd == VIM_SUBCMD_c || prev_sub_cmd == VIM_SUBCMD_y) {
+            vim_push_operator_motion(scratch.arena, ctx, &cmd_lst, &cmd, vim_state, prev_sub_cmd, ED_NavFirstNonemptyOfLine);
+          } else {
             cmd.cmd = ED_NavFirstNonemptyOfLine;
             push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
           }
@@ -951,7 +1100,9 @@ void vim_process_cmd(EditorCtx* ctx, VimProcessorState* vim_state, char c) {
             // Pull into insert.
             vim_change_state(vim_state, VIM_STATE_Insert);
           }
-          else {
+          else if (prev_sub_cmd == VIM_SUBCMD_y) {
+            vim_push_operator_motion(scratch.arena, ctx, &cmd_lst, &cmd, vim_state, prev_sub_cmd, ED_NavEndOfLine);
+          } else {
             cmd.cmd = ED_NavEndOfLine;
             push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
           }
@@ -1020,21 +1171,34 @@ void vim_process_cmd(EditorCtx* ctx, VimProcessorState* vim_state, char c) {
             cmd.cmd = ED_NavContentBeginning;
             cmd.flags |= ED_FLG_UpdateSelection;
             push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
-            // Now we can delete the selection.
             cmd.flags = ed_flag_remove(cmd.flags, ED_FLG_UpdateSelection);
             cmd.cmd = ED_DelDeleteChar;
             push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
           }
+          else if (prev_sub_cmd == VIM_SUBCMD_yg || prev_sub_cmd == VIM_SUBCMD_cg) {
+            VimSubCommand op = prev_sub_cmd == VIM_SUBCMD_yg ? VIM_SUBCMD_y : VIM_SUBCMD_c;
+            vim_push_operator_motion(scratch.arena, ctx, &cmd_lst, &cmd, vim_state, op, ED_NavContentBeginning);
+          }
           else if (prev_sub_cmd == VIM_SUBCMD_d) {
             vim_state->sub_cmd = VIM_SUBCMD_dg;
+          }
+          else if (prev_sub_cmd == VIM_SUBCMD_y) {
+            vim_state->sub_cmd = VIM_SUBCMD_yg;
+          }
+          else if (prev_sub_cmd == VIM_SUBCMD_c) {
+            vim_state->sub_cmd = VIM_SUBCMD_cg;
           }
           else {
             vim_state->sub_cmd = VIM_SUBCMD_g;
           }
           break;
         case '%':
-          cmd.cmd = ED_NavMatchingEncloser;
-          push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
+          if (prev_sub_cmd == VIM_SUBCMD_d || prev_sub_cmd == VIM_SUBCMD_c || prev_sub_cmd == VIM_SUBCMD_y) {
+            vim_push_operator_motion(scratch.arena, ctx, &cmd_lst, &cmd, vim_state, prev_sub_cmd, ED_NavMatchingEncloser);
+          } else {
+            cmd.cmd = ED_NavMatchingEncloser;
+            push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
+          }
           break;
         case 'e': // FIXME: find correct behavior for 'e'.
         case 'w':
@@ -1060,7 +1224,9 @@ void vim_process_cmd(EditorCtx* ctx, VimProcessorState* vim_state, char c) {
             push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
             vim_change_state(vim_state, VIM_STATE_Insert);
           }
-          else {
+          else if (prev_sub_cmd == VIM_SUBCMD_y) {
+            vim_push_operator_motion(scratch.arena, ctx, &cmd_lst, &cmd, vim_state, prev_sub_cmd, ED_NavWordRight);
+          } else {
             cmd.cmd = ED_NavWordRight;
             push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
           }
@@ -1070,8 +1236,9 @@ void vim_process_cmd(EditorCtx* ctx, VimProcessorState* vim_state, char c) {
           if (prev_sub_cmd == VIM_SUBCMD_d) {
             cmd.cmd = ED_DelDeleteChunk;
             push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
-          }
-          else {
+          } else if (prev_sub_cmd == VIM_SUBCMD_c || prev_sub_cmd == VIM_SUBCMD_y) {
+            vim_push_operator_motion(scratch.arena, ctx, &cmd_lst, &cmd, vim_state, prev_sub_cmd, ED_NavChunkRight);
+          } else {
             cmd.cmd = ED_NavChunkRight;
             push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
           }
@@ -1080,8 +1247,9 @@ void vim_process_cmd(EditorCtx* ctx, VimProcessorState* vim_state, char c) {
           if (prev_sub_cmd == VIM_SUBCMD_d) {
             cmd.cmd = ED_DelBackspaceWord;
             push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
-          }
-          else {
+          } else if (prev_sub_cmd == VIM_SUBCMD_c || prev_sub_cmd == VIM_SUBCMD_y) {
+            vim_push_operator_motion(scratch.arena, ctx, &cmd_lst, &cmd, vim_state, prev_sub_cmd, ED_NavWordLeft);
+          } else {
             cmd.cmd = ED_NavWordLeft;
             push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
           }
@@ -1090,19 +1258,28 @@ void vim_process_cmd(EditorCtx* ctx, VimProcessorState* vim_state, char c) {
           if (prev_sub_cmd == VIM_SUBCMD_d) {
             cmd.cmd = ED_DelBackspaceChunk;
             push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
-          }
-          else {
+          } else if (prev_sub_cmd == VIM_SUBCMD_c || prev_sub_cmd == VIM_SUBCMD_y) {
+            vim_push_operator_motion(scratch.arena, ctx, &cmd_lst, &cmd, vim_state, prev_sub_cmd, ED_NavChunkLeft);
+          } else {
             cmd.cmd = ED_NavChunkLeft;
             push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
           }
           break;
         case '}':
-          cmd.cmd = ED_NavEmptyBlockDown;
-          push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
+          if (prev_sub_cmd == VIM_SUBCMD_d || prev_sub_cmd == VIM_SUBCMD_c || prev_sub_cmd == VIM_SUBCMD_y) {
+            vim_push_operator_motion(scratch.arena, ctx, &cmd_lst, &cmd, vim_state, prev_sub_cmd, ED_NavEmptyBlockDown);
+          } else {
+            cmd.cmd = ED_NavEmptyBlockDown;
+            push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
+          }
           break;
         case '{':
-          cmd.cmd = ED_NavEmptyBlockUp;
-          push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
+          if (prev_sub_cmd == VIM_SUBCMD_d || prev_sub_cmd == VIM_SUBCMD_c || prev_sub_cmd == VIM_SUBCMD_y) {
+            vim_push_operator_motion(scratch.arena, ctx, &cmd_lst, &cmd, vim_state, prev_sub_cmd, ED_NavEmptyBlockUp);
+          } else {
+            cmd.cmd = ED_NavEmptyBlockUp;
+            push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
+          }
           break;
         case ':':
           cmd.cmd = ED_NavRequestGotoLine;
@@ -1305,7 +1482,15 @@ void vim_process_cmd(EditorCtx* ctx, VimProcessorState* vim_state, char c) {
           }
           break;
         case 'F':
-          vim_state->sub_cmd = VIM_SUBCMD_F;
+          if (prev_sub_cmd == VIM_SUBCMD_d) {
+            vim_state->sub_cmd = VIM_SUBCMD_dF;
+          } else if (prev_sub_cmd == VIM_SUBCMD_y) {
+            vim_state->sub_cmd = VIM_SUBCMD_yF;
+          } else if (prev_sub_cmd == VIM_SUBCMD_c) {
+            vim_state->sub_cmd = VIM_SUBCMD_cF;
+          } else {
+            vim_state->sub_cmd = VIM_SUBCMD_F;
+          }
           break;
         case 't':
           if (prev_sub_cmd == VIM_SUBCMD_d) {
@@ -1317,7 +1502,15 @@ void vim_process_cmd(EditorCtx* ctx, VimProcessorState* vim_state, char c) {
           }
           break;
         case 'T':
-          vim_state->sub_cmd = VIM_SUBCMD_T;
+          if (prev_sub_cmd == VIM_SUBCMD_d) {
+            vim_state->sub_cmd = VIM_SUBCMD_dT;
+          } else if (prev_sub_cmd == VIM_SUBCMD_y) {
+            vim_state->sub_cmd = VIM_SUBCMD_yT;
+          } else if (prev_sub_cmd == VIM_SUBCMD_c) {
+            vim_state->sub_cmd = VIM_SUBCMD_cT;
+          } else {
+            vim_state->sub_cmd = VIM_SUBCMD_T;
+          }
           break;
       }
       break;
