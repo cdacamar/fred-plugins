@@ -473,17 +473,52 @@ void vim_process_vis(EditorCtx* ctx, VimProcessorState* vim_state, char c) {
         push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
         break;
       case 'G':
-        cmd.cmd = ED_NavContentEnd;
-        push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
-        break;
-      case 'g':
-        if (prev_sub_cmd == VIM_SUBCMD_g)
-        {
-          cmd.cmd = ED_NavContentBeginning;
+        if (vim_state->repeat != 0) {
+          uint64_t line = FRED_Min(vim_state->repeat, ed_line_count(ctx));
+          EditorOffsetRange line_range = {0};
+          ed_byte_range_at_line(ctx, line, &line_range);
+          uint64_t* target = push_array(scratch.arena, uint64_t, 1);
+          *target = line_range.first_off;
+          cmd.cmd = ED_NavMoveCursorTo;
+          cmd.flags = ED_FLG_UpdateSelection;
+          cmd.byte_offsets.array = target;
+          cmd.byte_offsets.size = 1;
+          push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
+          cmd.cmd = ED_NavFirstNonemptyOfLine;
+          cmd.flags = ED_FLG_UpdateSelection;
+          cmd.byte_offsets.array = 0;
+          cmd.byte_offsets.size = 0;
+          push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
+          vim_state->repeat = 0;
+        } else {
+          cmd.cmd = ED_NavContentEnd;
           push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
         }
-        else
-        {
+        break;
+      case 'g':
+        if (prev_sub_cmd == VIM_SUBCMD_g) {
+          if (vim_state->repeat != 0) {
+            uint64_t line = FRED_Min(vim_state->repeat, ed_line_count(ctx));
+            EditorOffsetRange line_range = {0};
+            ed_byte_range_at_line(ctx, line, &line_range);
+            uint64_t* target = push_array(scratch.arena, uint64_t, 1);
+            *target = line_range.first_off;
+            cmd.cmd = ED_NavMoveCursorTo;
+            cmd.flags = ED_FLG_UpdateSelection;
+            cmd.byte_offsets.array = target;
+            cmd.byte_offsets.size = 1;
+            push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
+            cmd.cmd = ED_NavFirstNonemptyOfLine;
+            cmd.flags = ED_FLG_UpdateSelection;
+            cmd.byte_offsets.array = 0;
+            cmd.byte_offsets.size = 0;
+            push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
+            vim_state->repeat = 0;
+          } else {
+            cmd.cmd = ED_NavContentBeginning;
+            push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
+          }
+        } else {
           vim_state->sub_cmd = VIM_SUBCMD_g;
         }
         break;
