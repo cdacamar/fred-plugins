@@ -35,6 +35,8 @@ typedef struct VimProcessorState {
   VimSubCommand sub_cmd;
   uint32_t visual_line_mode;  // we don't want to reimplement visual mode twice, so it's just a flag
   uint64_t visual_line_mode_origin_offset;
+  uint64_t insert_session_start_offset;
+  uint32_t insert_session_start_valid;
   uint32_t repeat;
   Vec4f default_color;
   Vec4f ins_color;
@@ -156,6 +158,8 @@ void vim_esc(EditorCtx* ctx, VimProcessorState* vim_state) {
   vim_state->repeat = 0;
   vim_state->visual_line_mode = 0;
   vim_state->visual_line_mode_origin_offset = 0;
+  vim_state->insert_session_start_offset = 0;
+  vim_state->insert_session_start_valid = 0;
 }
 
 // Returns false if there is more than one cursor
@@ -1185,51 +1189,140 @@ void vim_process_cmd(EditorCtx* ctx, VimProcessorState* vim_state, char c) {
   scratch_end(scratch);
 }
 
+void vim_insert_ctrl_u(EditorCtx* ctx, VimProcessorState* vim_state) {
+  Temp scratch = scratch_begin(NULL);
+  EditorCursorArray cursors = {0};
+  ed_cursor_ranges(scratch.arena, ctx, &cursors);
+  if (cursors.size != 1) {
+    scratch_end(scratch);
+    return;
+  }
+
+  uint64_t cursor_offset = cursors.array[0].cursor_off;
+  uint64_t line = ed_line_at_offset(ctx, cursor_offset);
+  EditorOffsetRange line_range = {0};
+  ed_byte_range_at_line(ctx, line, &line_range);
+  if (cursor_offset == line_range.first_off && line > 1) {
+    EditorOffsetRange previous_line_range = {0};
+    ed_byte_range_at_line(ctx, line - 1, &previous_line_range);
+    uint64_t* offsets = push_array(scratch.arena, uint64_t, 2);
+    offsets[0] = previous_line_range.last_off;
+    offsets[1] = line_range.first_off;
+    if (offsets[0] < offsets[1]) {
+      EditorCmd cmd = {0};
+      cmd.cmd = ED_SelectionClearSelections;
+      ed_push_command(ctx, &cmd);
+      cmd.cmd = ED_NavMoveCursorTo;
+      cmd.byte_offsets.array = &offsets[0];
+      cmd.byte_offsets.size = 1;
+      ed_push_command(ctx, &cmd);
+      cmd.cmd = ED_NavMoveCursorTo;
+      cmd.flags = ED_FLG_UpdateSelection;
+      cmd.byte_offsets.array = &offsets[1];
+      cmd.byte_offsets.size = 1;
+      ed_push_command(ctx, &cmd);
+      cmd.cmd = ED_DelDeleteChar;
+      cmd.flags = 0;
+      cmd.byte_offsets.array = 0;
+      cmd.byte_offsets.size = 0;
+      ed_push_command(ctx, &cmd);
+      vim_state->insert_session_start_offset = offsets[0];
+      vim_state->insert_session_start_valid = 1;
+    }
+    scratch_end(scratch);
+    return;
+  }
+
+  uint64_t start_offset = line_range.first_off;
+  if (vim_state->insert_session_start_valid &&
+      vim_state->insert_session_start_offset >= line_range.first_off &&
+      vim_state->insert_session_start_offset < cursor_offset) {
+    start_offset = vim_state->insert_session_start_offset;
+  }
+  if (start_offset < cursor_offset) {
+    uint64_t* offsets = push_array(scratch.arena, uint64_t, 2);
+    offsets[0] = start_offset;
+    offsets[1] = cursor_offset;
+    EditorCmd cmd = {0};
+    cmd.cmd = ED_SelectionClearSelections;
+    ed_push_command(ctx, &cmd);
+    cmd.cmd = ED_NavMoveCursorTo;
+    cmd.byte_offsets.array = &offsets[0];
+    cmd.byte_offsets.size = 1;
+    ed_push_command(ctx, &cmd);
+    cmd.cmd = ED_NavMoveCursorTo;
+    cmd.flags = ED_FLG_UpdateSelection;
+    cmd.byte_offsets.array = &offsets[1];
+    cmd.byte_offsets.size = 1;
+    ed_push_command(ctx, &cmd);
+    cmd.cmd = ED_DelDeleteChar;
+    cmd.flags = 0;
+    cmd.byte_offsets.array = 0;
+    cmd.byte_offsets.size = 0;
+    ed_push_command(ctx, &cmd);
+    vim_state->insert_session_start_offset = start_offset;
+    vim_state->insert_session_start_valid = 1;
+  }
+  scratch_end(scratch);
+}
+
 void vim_process(EditorCtx* ctx, UIState* state, VimProcessorState* vim_state, char c) {
+  VimState previous_state = vim_state->state;
   EditorCmd cmd = {0};
   uint32_t processed = 0;
   if (mod_active(OS_KEY_MOD_Ctrl)) {
-    if (vim_state->state == VIM_STATE_Visual) {
-        switch (c) {
-        case 'd':
-          cmd.cmd = ED_NavPageDown;
-          cmd.flags |= ED_FLG_UpdateSelection;
-          ed_push_command(ctx, &cmd);
-          break;
-        case 'u':
-          cmd.cmd = ED_NavPageUp;
-          cmd.flags |= ED_FLG_UpdateSelection;
-          ed_push_command(ctx, &cmd);
-          break;
-        }
+    if (vim_insert_like(vim_state)) {
+      switch (c) {
+      case 'd':
+      case 't':
+      case 'u':
+        processed = 1;
+        break;
+      }
+    } else if (vim_state->state == VIM_STATE_Visual) {
+      switch (c) {
+      case 'd':
+        cmd.cmd = ED_NavPageDown;
+        cmd.flags |= ED_FLG_UpdateSelection;
+        ed_push_command(ctx, &cmd);
+        processed = 1;
+        break;
+      case 'u':
+        cmd.cmd = ED_NavPageUp;
+        cmd.flags |= ED_FLG_UpdateSelection;
+        ed_push_command(ctx, &cmd);
+        processed = 1;
+        break;
+      }
     }
-    else {
-      // Basic navigation.
-      switch (c)
-      {
+    else if (vim_state->state == VIM_STATE_Command) {
+      switch (c) {
       case 'd':
         cmd.cmd = ED_NavPageDown;
         ed_push_command(ctx, &cmd);
+        processed = 1;
         break;
       case 'u':
         cmd.cmd = ED_NavPageUp;
         ed_push_command(ctx, &cmd);
+        processed = 1;
         break;
       case 'j':
         if (mod_active(OS_KEY_MOD_Alt)) {
           cmd.cmd = ED_MCDupCursorDown;
           ed_push_command(ctx, &cmd);
+          processed = 1;
         }
         break;
       case 'k':
         if (mod_active(OS_KEY_MOD_Alt)) {
           cmd.cmd = ED_MCDupCursorUp;
           ed_push_command(ctx, &cmd);
+          processed = 1;
         }
         break;
       }
     }
-    processed = 1;
   }
 
   if (!processed) {
@@ -1251,6 +1344,19 @@ void vim_process(EditorCtx* ctx, UIState* state, VimProcessorState* vim_state, c
       vim_process_cmd(ctx, vim_state, c);
       break;
     }
+  }
+
+  if ((previous_state != VIM_STATE_Insert && previous_state != VIM_STATE_Replace) &&
+      vim_insert_like(vim_state)) {
+    Temp scratch = scratch_begin(NULL);
+    uint64_t cursor_offset = 0;
+    if (current_cursor_offset(scratch.arena, ctx, &cursor_offset)) {
+      vim_state->insert_session_start_offset = cursor_offset;
+      vim_state->insert_session_start_valid = 1;
+    } else {
+      vim_state->insert_session_start_valid = 0;
+    }
+    scratch_end(scratch);
   }
 
   if (vim_state->visual_line_mode)
@@ -1275,6 +1381,24 @@ DEF_PLUGIN_EDITOR_INPUT_HOOK() {
 
   if (key_match(OS_KEY_Esc)) {
     vim_esc(ctx, vim_state);
+  }
+
+  if (vim_insert_like(vim_state)) {
+    if (key_match(OS_KEY_D, .mods = OS_KEY_MOD_Ctrl)) {
+      cmd.cmd = ED_NavBeginningOfLine;
+      ed_push_command(ctx, &cmd);
+      cmd.cmd = ED_SpecUntab;
+      ed_push_command(ctx, &cmd);
+    }
+    if (key_match(OS_KEY_T, .mods = OS_KEY_MOD_Ctrl)) {
+      cmd.cmd = ED_NavBeginningOfLine;
+      ed_push_command(ctx, &cmd);
+      cmd.cmd = ED_SpecTab;
+      ed_push_command(ctx, &cmd);
+    }
+    if (key_match(OS_KEY_U, .mods = OS_KEY_MOD_Ctrl)) {
+        vim_insert_ctrl_u(ctx, vim_state);
+    }
   }
 
   uint32_t nav_cmd = 0;
