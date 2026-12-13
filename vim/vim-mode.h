@@ -881,11 +881,38 @@ void vim_process_cmd(EditorCtx* ctx, VimProcessorState* vim_state, char c) {
           }
           break;
         case 'G':
-          if (prev_sub_cmd == VIM_SUBCMD_d) {
+          if (vim_state->repeat != 0) {
+            uint64_t line = FRED_Min(vim_state->repeat, ed_line_count(ctx));
+            EditorOffsetRange line_range = {0};
+            ed_byte_range_at_line(ctx, line, &line_range);
+            uint64_t* target = push_array(scratch.arena, uint64_t, 1);
+            *target = line_range.first_off;
+            cmd.cmd = ED_NavMoveCursorTo;
+            cmd.byte_offsets.array = target;
+            cmd.byte_offsets.size = 1;
+            if (prev_sub_cmd == VIM_SUBCMD_d) {
+              cmd.flags |= ED_FLG_UpdateSelection;
+            }
+            push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
+            cmd.flags = 0;
+            cmd.byte_offsets.array = 0;
+            cmd.byte_offsets.size = 0;
+            cmd.cmd = ED_NavFirstNonemptyOfLine;
+            if (prev_sub_cmd == VIM_SUBCMD_d) {
+              cmd.flags = ED_FLG_UpdateSelection;
+            }
+            push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
+            if (prev_sub_cmd == VIM_SUBCMD_d) {
+              cmd.flags = ed_flag_remove(cmd.flags, ED_FLG_UpdateSelection);
+              cmd.cmd = ED_DelDeleteChar;
+              push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
+            }
+            vim_state->repeat = 0;
+          }
+          else if (prev_sub_cmd == VIM_SUBCMD_d) {
             cmd.cmd = ED_NavContentEnd;
             cmd.flags |= ED_FLG_UpdateSelection;
             push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
-            // Now we can delete the selection.
             cmd.flags = ed_flag_remove(cmd.flags, ED_FLG_UpdateSelection);
             cmd.cmd = ED_DelDeleteChar;
             push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
