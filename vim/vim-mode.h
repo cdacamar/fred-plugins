@@ -153,7 +153,14 @@ void flush_vim_cmd_list(EditorCtx* ctx, VimProcessorState* vim_state, VimCmdBuff
 // Various helpers.
 #define ed_flag_remove(e, f) ((e) & (~(f)))
 
-#define vim_change_state(x, s) x->state = s
+void vim_change_state(VimProcessorState* vim_state, VimState next_state) {
+  if (vim_state->state != VIM_STATE_Visual || next_state != VIM_STATE_Visual) {
+    vim_state->visual_line_mode = 0;
+    vim_state->visual_line_mode_origin_offset = 0;
+  }
+  vim_state->state = next_state;
+}
+
 #define vim_insert_like(s) (s->state == VIM_STATE_Insert || s->state == VIM_STATE_Replace)
 
 uint32_t vim_repeat_append(uint32_t repeat, uint32_t digit) {
@@ -576,9 +583,42 @@ void vim_process_vis(EditorCtx* ctx, VimProcessorState* vim_state, char c) {
         push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
         break;
       case 'd':
+        if (vim_state->visual_line_mode) {
+          uint64_t cursor_offset = 0;
+          if (current_cursor_offset(scratch.arena, ctx, &cursor_offset)) {
+            uint64_t origin_line = ed_line_at_offset(ctx, vim_state->visual_line_mode_origin_offset);
+            uint64_t current_line = ed_line_at_offset(ctx, cursor_offset);
+            uint64_t first_line = FRED_Min(origin_line, current_line);
+            uint64_t line_count = FRED_Max(origin_line, current_line) - first_line + 1;
+            EditorOffsetRange first_line_range = {0};
+            ed_byte_range_at_line(ctx, first_line, &first_line_range);
+            uint64_t* target = push_array(scratch.arena, uint64_t, 1);
+            *target = first_line_range.first_off;
+
+            cmd.cmd = ED_RequestClipboardCopy;
+            push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
+            cmd.cmd = ED_SelectionClearSelections;
+            push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
+            cmd.cmd = ED_NavMoveCursorTo;
+            cmd.byte_offsets.array = target;
+            cmd.byte_offsets.size = 1;
+            push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
+            cmd.byte_offsets.array = 0;
+            cmd.byte_offsets.size = 0;
+            cmd.cmd = ED_DelDeleteLine;
+            for (uint64_t i = 0; i < line_count; ++i) {
+              push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
+            }
+            vim_state->repeat = 0;
+          } else {
+            cmd.cmd = ED_DelDeleteChar;
+            push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
+          }
+        } else {
+          cmd.cmd = ED_DelDeleteChar;
+          push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
+        }
         vim_change_state(vim_state, VIM_STATE_Default);
-        cmd.cmd = ED_DelDeleteChar;
-        push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
         break;
       case 'x':
         vim_change_state(vim_state, VIM_STATE_Default);
@@ -1498,8 +1538,7 @@ void vim_process(EditorCtx* ctx, UIState* state, VimProcessorState* vim_state, c
     scratch_end(scratch);
   }
 
-  if (vim_state->visual_line_mode)
-  {
+  if (vim_state->state == VIM_STATE_Visual && vim_state->visual_line_mode) {
     vim_visual_line_mode_update_selection(ctx, vim_state);
   }
 }
@@ -1559,7 +1598,7 @@ DEF_PLUGIN_EDITOR_INPUT_HOOK() {
       cmd.flags |= ED_FLG_UpdateSelection;
     }
     ed_push_command(ctx, &cmd);
-    if (vim_state->visual_line_mode) {
+    if (vim_state->state == VIM_STATE_Visual && vim_state->visual_line_mode) {
       vim_visual_line_mode_update_selection(ctx, vim_state);
     }
   }
