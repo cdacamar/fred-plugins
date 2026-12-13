@@ -1255,6 +1255,44 @@ void vim_process_cmd(EditorCtx* ctx, VimProcessorState* vim_state, char c) {
   scratch_end(scratch);
 }
 
+void vim_insert_indent_line(EditorCtx* ctx, uint32_t command) {
+  Temp scratch = scratch_begin(NULL);
+  EditorCursorArray cursors = {0};
+  ed_cursor_ranges(scratch.arena, ctx, &cursors);
+  if (cursors.size != 1) {
+    scratch_end(scratch);
+    return;
+  }
+
+  uint64_t cursor_offset = cursors.array[0].cursor_off;
+  uint64_t line = ed_line_at_offset(ctx, cursor_offset);
+  EditorOffsetRange line_range = {0};
+  ed_byte_range_at_line(ctx, line, &line_range);
+  uint64_t* offsets = push_array(scratch.arena, uint64_t, 2);
+  offsets[0] = line_range.first_off;
+  offsets[1] = cursor_offset;
+  EditorCmd cmd = {0};
+  cmd.cmd = ED_SelectionClearSelections;
+  ed_push_command(ctx, &cmd);
+  cmd.cmd = ED_NavMoveCursorTo;
+  cmd.byte_offsets.array = &offsets[0];
+  cmd.byte_offsets.size = 1;
+  ed_push_command(ctx, &cmd);
+  cmd.cmd = ED_NavMoveCursorTo;
+  cmd.flags = ED_FLG_UpdateSelection;
+  cmd.byte_offsets.array = &offsets[1];
+  cmd.byte_offsets.size = 1;
+  ed_push_command(ctx, &cmd);
+  cmd.cmd = command;
+  cmd.flags = 0;
+  cmd.byte_offsets.array = 0;
+  cmd.byte_offsets.size = 0;
+  ed_push_command(ctx, &cmd);
+  cmd.cmd = ED_SelectionClearSelections;
+  ed_push_command(ctx, &cmd);
+  scratch_end(scratch);
+}
+
 void vim_insert_ctrl_u(EditorCtx* ctx, VimProcessorState* vim_state) {
   Temp scratch = scratch_begin(NULL);
   EditorCursorArray cursors = {0};
@@ -1451,16 +1489,10 @@ DEF_PLUGIN_EDITOR_INPUT_HOOK() {
 
   if (vim_insert_like(vim_state)) {
     if (key_match(OS_KEY_D, .mods = OS_KEY_MOD_Ctrl)) {
-      cmd.cmd = ED_NavBeginningOfLine;
-      ed_push_command(ctx, &cmd);
-      cmd.cmd = ED_SpecUntab;
-      ed_push_command(ctx, &cmd);
+      vim_insert_indent_line(ctx, ED_SpecUntab);
     }
     if (key_match(OS_KEY_T, .mods = OS_KEY_MOD_Ctrl)) {
-      cmd.cmd = ED_NavBeginningOfLine;
-      ed_push_command(ctx, &cmd);
-      cmd.cmd = ED_SpecTab;
-      ed_push_command(ctx, &cmd);
+      vim_insert_indent_line(ctx, ED_SpecTab);
     }
     if (key_match(OS_KEY_U, .mods = OS_KEY_MOD_Ctrl)) {
         vim_insert_ctrl_u(ctx, vim_state);
