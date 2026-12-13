@@ -1277,6 +1277,36 @@ DEF_PLUGIN_EDITOR_INPUT_HOOK() {
     vim_esc(ctx, vim_state);
   }
 
+  uint32_t nav_cmd = 0;
+  if (key_match(OS_KEY_Left)) {
+    nav_cmd = ED_NavLeft;
+  } else if (key_match(OS_KEY_Right)) {
+    nav_cmd = ED_NavRight;
+  } else if (key_match(OS_KEY_Up)) {
+    nav_cmd = ED_NavLineUp;
+  } else if (key_match(OS_KEY_Down)) {
+    nav_cmd = ED_NavLineDown;
+  } else if (key_match(OS_KEY_Home)) {
+    nav_cmd = ED_NavBeginningOfLine;
+  } else if (key_match(OS_KEY_End)) {
+    nav_cmd = ED_NavEndOfLine;
+  } else if (key_match(OS_KEY_PageUp)) {
+    nav_cmd = ED_NavPageUp;
+  } else if (key_match(OS_KEY_PageDown)) {
+    nav_cmd = ED_NavPageDown;
+  }
+
+  if (nav_cmd != 0) {
+    cmd.cmd = nav_cmd;
+    if (vim_state->state == VIM_STATE_Visual) {
+      cmd.flags |= ED_FLG_UpdateSelection;
+    }
+    ed_push_command(ctx, &cmd);
+    if (vim_state->visual_line_mode) {
+      vim_visual_line_mode_update_selection(ctx, vim_state);
+    }
+  }
+
   if (key_match(OS_KEY_Backspace)) {
     if (vim_insert_like(vim_state)) {
       cmd.cmd = ED_DelBackspaceChar;
