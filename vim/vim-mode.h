@@ -1,5 +1,6 @@
 #define true 1
 #define false 0
+#define VIM_GROWTH_REPEAT_MAX 10000
 
 typedef enum VimState {
   VIM_STATE_Command,
@@ -114,20 +115,39 @@ void push_vim_cmd_entry(Arena* arena, VimCmdBufferList* lst, EditorCmd* cmd) {
 }
 
 void flush_vim_cmd_list(EditorCtx* ctx, VimProcessorState* vim_state, VimCmdBufferList* lst) {
-  uint32_t rep_count = 1;
-  // We only want to consider repeat once commands are queued up.
+  uint64_t rep_count = 1;
   if (vim_state->repeat > 1 && lst->count != 0) {
-    rep_count += vim_state->repeat - 1;
-    // Consume the repeat value.
+    uint64_t content_size = ed_content_byte_count(ctx);
+    uint64_t line_count = ed_line_count(ctx);
+    uint64_t execution_limit = content_size + line_count + 1;
+    uint32_t may_grow_buffer = 0;
+
+    for EachNode(VimCmdBufferEntry, n, lst->first) {
+      switch (n->cmd.cmd) {
+      case ED_InsInsert:
+      case ED_InsReplace:
+      case ED_InsOverwriteInsertBuf:
+      case ED_InsOpenLineBelow:
+      case ED_InsOpenLineAbove:
+      case ED_RequestClipboardPaste:
+      case ED_RequestClipboardPasteBeforeCursor:
+        may_grow_buffer = 1;
+        break;
+      }
+    }
+
+    if (may_grow_buffer) {
+      execution_limit = VIM_GROWTH_REPEAT_MAX;
+    }
+    rep_count = FRED_Min(vim_state->repeat, execution_limit);
     vim_state->repeat = 0;
   }
 
-  do {
+  for (uint64_t i = 0; i < rep_count; ++i) {
     for EachNode(VimCmdBufferEntry, n, lst->first) {
       ed_push_command(ctx, &n->cmd);
     }
-    --rep_count;
-  } while (rep_count > 0);
+  }
 }
 
 // Various helpers.
@@ -135,6 +155,14 @@ void flush_vim_cmd_list(EditorCtx* ctx, VimProcessorState* vim_state, VimCmdBuff
 
 #define vim_change_state(x, s) x->state = s
 #define vim_insert_like(s) (s->state == VIM_STATE_Insert || s->state == VIM_STATE_Replace)
+
+uint32_t vim_repeat_append(uint32_t repeat, uint32_t digit) {
+  uint32_t max_repeat = (uint32_t)-1;
+  if (repeat > (max_repeat - digit) / 10) {
+    return max_repeat;
+  }
+  return repeat * 10 + digit;
+}
 
 void vim_esc(EditorCtx* ctx, VimProcessorState* vim_state) {
   // First, clear all selections.
@@ -357,8 +385,7 @@ void vim_process_vis(EditorCtx* ctx, VimProcessorState* vim_state, char c) {
       case '7':
       case '8':
       case '9':
-        vim_state->repeat *= 10;
-        vim_state->repeat += (c - '0');
+        vim_state->repeat = vim_repeat_append(vim_state->repeat, (uint32_t)(c - '0'));
         // Preserve whatever command we were processing.
         vim_state->sub_cmd = prev_sub_cmd;
         captured_repeat = 1;
@@ -414,7 +441,7 @@ void vim_process_vis(EditorCtx* ctx, VimProcessorState* vim_state, char c) {
       case '0':
         if (vim_state->repeat != 0)
         {
-          vim_state->repeat *= 10;
+          vim_state->repeat = vim_repeat_append(vim_state->repeat, 0);
           // Preserve whatever command we were processing.
           vim_state->sub_cmd = prev_sub_cmd;
           captured_repeat = 1;
@@ -721,8 +748,7 @@ void vim_process_cmd(EditorCtx* ctx, VimProcessorState* vim_state, char c) {
         case '7':
         case '8':
         case '9':
-          vim_state->repeat *= 10;
-          vim_state->repeat += (c - '0');
+        vim_state->repeat = vim_repeat_append(vim_state->repeat, (uint32_t)(c - '0'));
           // Preserve whatever command we were processing.
           vim_state->sub_cmd = prev_sub_cmd;
           captured_repeat = 1;
@@ -782,7 +808,7 @@ void vim_process_cmd(EditorCtx* ctx, VimProcessorState* vim_state, char c) {
         case '0':
           // Process repeats first.
           if (vim_state->repeat != 0) {
-            vim_state->repeat *= 10;
+            vim_state->repeat = vim_repeat_append(vim_state->repeat, 0);
             // Preserve whatever command we were processing.
             vim_state->sub_cmd = prev_sub_cmd;
             captured_repeat = 1;
@@ -871,8 +897,21 @@ void vim_process_cmd(EditorCtx* ctx, VimProcessorState* vim_state, char c) {
           break;
         case 'g':
           if (prev_sub_cmd == VIM_SUBCMD_g) {
-            cmd.cmd = ED_NavContentBeginning;
-            push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
+            if (vim_state->repeat != 0) {
+              uint64_t line = FRED_Min(vim_state->repeat, ed_line_count(ctx));
+              EditorOffsetRange line_range = {0};
+              ed_byte_range_at_line(ctx, line, &line_range);
+              uint64_t* target = push_array(scratch.arena, uint64_t, 1);
+              *target = line_range.first_off;
+              cmd.cmd = ED_NavMoveCursorTo;
+              cmd.byte_offsets.array = target;
+              cmd.byte_offsets.size = 1;
+              push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
+              vim_state->repeat = 0;
+            } else {
+              cmd.cmd = ED_NavContentBeginning;
+              push_vim_cmd_entry(scratch.arena, &cmd_lst, &cmd);
+            }
           }
           else if (prev_sub_cmd == VIM_SUBCMD_dg) {
             cmd.cmd = ED_NavContentBeginning;
