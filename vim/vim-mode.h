@@ -268,6 +268,7 @@ void vim_visual_line_mode_update_selection(EditorCtx* ctx, VimProcessorState* vi
 
   if (!current_cursor_offset(scratch.arena, ctx, &current_offset))
   {
+    scratch_end(scratch);
     return;
   }
 
